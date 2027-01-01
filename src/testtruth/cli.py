@@ -16,6 +16,7 @@ from testtruth.reporter import (
     format_github_annotations,
     format_markdown_report,
     format_text_report,
+    format_sarif_report,
     render_testtruth_html,
 )
 
@@ -69,6 +70,8 @@ def _emit(report: TestTruthReport, fmt: str, html_out: Path | None) -> int:
         print(format_markdown_report(report))
     elif fmt == "github":
         print(format_github_annotations(report))
+    elif fmt == "sarif":
+        print(format_sarif_report(report))
     else:
         print(format_text_report(report))
     return report.exit_code
@@ -85,7 +88,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_chk = sub.add_parser("check", help="Inspect Python tests for weak, vacuous, skipped, or over-mocked tests.")
     p_chk.add_argument("paths", nargs="+", type=Path, help="Test files or directories.")
-    p_chk.add_argument("--format", choices=("text", "json", "markdown", "github"), default="text")
+    p_chk.add_argument("--format", choices=("text", "json", "markdown", "github", "sarif"), default="text")
     p_chk.add_argument("--html", type=Path, default=None)
 
     p_diff = sub.add_parser("diff", help="Detect deleted/weakened assertions and skips between files or git refs.")
@@ -93,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
     p_diff.add_argument("new_file", type=Path, nargs="?", default=None)
     p_diff.add_argument("--git-ref", default=None, help="Compare working tree tests against a git revision (e.g. HEAD~1).")
     p_diff.add_argument("--repo-root", type=Path, default=Path("."))
-    p_diff.add_argument("--format", choices=("text", "json", "markdown", "github"), default="text")
+    p_diff.add_argument("--format", choices=("text", "json", "markdown", "github", "sarif"), default="text")
     p_diff.add_argument("--html", type=Path, default=None)
 
     p_mut = sub.add_parser("mutate", help="Run controlled AST mutations to verify tests actually catch real bugs.")
@@ -102,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
     p_mut.add_argument("--tests", type=Path, required=True, help="Unittest or pytest file/directory.")
     p_mut.add_argument("--runner", choices=("unittest", "pytest"), default="unittest")
     p_mut.add_argument("--max-mutants", type=int, default=30)
-    p_mut.add_argument("--format", choices=("text", "json", "markdown", "github"), default="text")
+    p_mut.add_argument("--format", choices=("text", "json", "markdown", "github", "sarif"), default="text")
     p_mut.add_argument("--html", type=Path, default=None)
 
     p_demo = sub.add_parser("demo", help="Run side-by-side experiment comparing weak AI-style tests vs strong tests.")

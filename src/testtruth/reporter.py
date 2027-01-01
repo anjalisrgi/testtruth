@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import html
+import json
+from pathlib import Path
+from urllib.parse import quote
 
 from testtruth.models import TestTruthReport
 
@@ -158,3 +161,109 @@ def render_testtruth_html(
         f"<tbody>{f_rows}</tbody></table></div>"
         f"{mut_section}</body></html>\n"
     )
+
+def _sarif_uri(file_path: str) -> str:
+    """Return a repository-relative, percent-encoded URI when possible."""
+    path = Path(file_path)
+    if path.is_absolute():
+        try:
+            path = path.resolve().relative_to(Path.cwd().resolve())
+        except ValueError:
+            return path.as_uri()
+    return quote(path.as_posix())
+
+
+def format_sarif_report(report: TestTruthReport) -> str:
+    """Format TestTruth findings as SARIF 2.1.0."""
+    severity_levels = {
+        "high": "error",
+        "critical": "error",
+        "medium": "warning",
+        "low": "note",
+        "info": "note",
+    }
+
+    rules = {}
+    results = []
+
+    def add_rule(rule_id: str, description: str) -> None:
+        if rule_id not in rules:
+            rules[rule_id] = {
+                "id": rule_id,
+                "shortDescription": {"text": description},
+            }
+
+    for finding in report.findings:
+        add_rule(finding.code, finding.category.replace("_", " "))
+
+        result = {
+            "ruleId": finding.code,
+            "level": severity_levels.get(finding.severity, "note"),
+            "message": {"text": finding.message},
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": {
+                        "uri": _sarif_uri(finding.file_path)
+                    },
+                    "region": {"startLine": max(1, finding.line)},
+                }
+            }],
+            "properties": {
+                "testName": finding.test_name,
+                "category": finding.category,
+            },
+        }
+
+        if finding.suggestion:
+            result["properties"]["suggestion"] = finding.suggestion
+
+        results.append(result)
+
+    if report.mutation_report:
+        for mutant in report.mutation_report.outcomes:
+            if mutant.killed:
+                continue
+
+            rule_id = "MUTATION_SURVIVED"
+            add_rule(rule_id, "A mutated implementation survived the test suite")
+
+            results.append({
+                "ruleId": rule_id,
+                "level": "error",
+                "message": {
+                    "text": (
+                        f"{mutant.mutant_id} survived mutation "
+                        f"({mutant.mutation_kind}): "
+                        f"{mutant.original_code} -> {mutant.mutated_code}"
+                    )
+                },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": {
+                            "uri": _sarif_uri(mutant.source_file)
+                        },
+                        "region": {"startLine": max(1, mutant.line)},
+                    }
+                }],
+                "properties": {
+                    "mutantId": mutant.mutant_id,
+                    "mutationKind": mutant.mutation_kind,
+                },
+            })
+
+    sarif = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "TestTruth",
+                    "informationUri": "https://github.com/anjalisrgi/testtruth",
+                    "rules": list(rules.values()),
+                }
+            },
+            "results": results,
+        }],
+    }
+
+    return json.dumps(sarif, indent=2)
