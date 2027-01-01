@@ -109,11 +109,15 @@ def _generate_mutated_sources(source: str, filename: str, max_mutants: int) -> l
                     mutants.append((lineno, f"compare ({label})", orig_line, label, mut_src))
                     break
 
-        elif isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool) and node.value not in (0, 1):
-            new_val = 1
+        elif isinstance(node, ast.Constant) and type(node.value) in (bool, int):
+            # bool is a subclass of int: preserve the literal type.
+            if isinstance(node.value, bool):
+                new_val = not node.value
+            else:
+                new_val = 0 if node.value == 1 else 1
             mut_tree = copy.deepcopy(tree)
             for cand in ast.walk(mut_tree):
-                if isinstance(cand, ast.Constant) and cand.value == node.value and getattr(cand, "lineno", 0) == lineno and getattr(cand, "col_offset", -1) == node.col_offset:
+                if isinstance(cand, ast.Constant) and type(cand.value) is type(node.value) and cand.value == node.value and getattr(cand, "lineno", 0) == lineno and getattr(cand, "col_offset", -1) == node.col_offset:
                     cand.value = new_val
                     break
             ast.fix_missing_locations(mut_tree)

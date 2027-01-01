@@ -27,8 +27,8 @@ Observed locally on Python 3.12 (`refund_service.py`):
 
 | Test Suite | `unittest` Result | Static Findings | Controlled Mutations Killed | Escaped Defects |
 |---|---|---|---|---|
-| Weak AI-style suite (`is not None`, `!= "ERROR"`, `assert True`) | **PASSED (2/2)** | `2` High (`TT002`, `TT003`) | **0.00% (`0/6`)** | `6/6` escaped (`payout = order_amount + fee`, `amount -> 1`, boundary flips) |
-| Strong business-invariant suite (`== "SUCCESS"`, `== 4900`, bounds) | **PASSED (2/2)** | `0` (`PASS`) | **100.00% (`6/6`)** | `0` escaped |
+| Weak AI-style suite (`is not None`, `!= "ERROR"`, `assert True`) | **PASSED (2/2)** | `2` High (`TT002`, `TT003`) | **0.00% (`0/10`)** | `10/10` escaped (`payout = order_amount + fee`, `amount -> 1`, boundary flips) |
+| Strong business-invariant suite (`== "SUCCESS"`, `== 4900`, bounds) | **PASSED (2/2)** | `0` (`PASS`) | **100.00% (`10/10`)** | `0` escaped |
 
 In [`benchmarks/run_50_test_experiment.py`](benchmarks/run_50_test_experiment.py), a 50-test suite modeled after permissive AI-generated tests passed `unittest` (`50/50`), triggered `55` TestTruth AST findings, and caught only **1 / 12 (`8.33%`)** controlled AST mutations.
 
@@ -44,7 +44,7 @@ flowchart LR
     MUT --> RPT
 ```
 
-Engineering docs: [Architecture](docs/architecture.md) · [ADRs](docs/design-decisions.md) · [Diagnostic Rules](docs/failure-modes.md) · [Methodology](docs/benchmark-methodology.md) · [Limitations](docs/limitations.md) · [Release Policy](docs/release-policy.md) · [Sample HTML Report](docs/testtruth_demo.html) · [Contributing](CONTRIBUTING.md)
+Engineering docs: [Architecture](docs/architecture.md) · [ADRs](docs/design-decisions.md) · [Diagnostic Rules](docs/failure-modes.md) · [Methodology](docs/benchmark-methodology.md) · [Limitations](docs/limitations.md) · [Release Policy](docs/release-policy.md) · [Earlier sample HTML report](docs/testtruth_demo.html) · [Contributing](CONTRIBUTING.md)
 
 ## Quick Start
 

@@ -1,5 +1,6 @@
 """Integration tests for TestTruth controlled AST mutator and CLI workflows."""
 
+import ast
 import contextlib
 import io
 import json
@@ -11,7 +12,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from testtruth.cli import main
-from testtruth.mutator import run_mutation_verification
+from testtruth.mutator import _generate_mutated_sources, run_mutation_verification
 
 
 class TestMutatorAndCLI(unittest.TestCase):
@@ -41,7 +42,8 @@ class TestMutatorAndCLI(unittest.TestCase):
                 "class T(unittest.TestCase):\n"
                 "    def test_ok(self):\n"
                 "        self.assertEqual(total_price(100, 2), 225)\n"
-                "        self.assertEqual(total_price(100, 0), 0)\n",
+                "        self.assertEqual(total_price(100, 0), 0)\n"
+                "        self.assertEqual(total_price(100, 1), 125)\n",
                 encoding="utf-8",
             )
 
@@ -96,6 +98,65 @@ class TestMutatorAndCLI(unittest.TestCase):
                     self.assertEqual(rep.survived_mutants, survived, kind)
                     if survived:
                         self.assertEqual(rep.escaped_examples[0].mutation_kind, kind)
+
+    def test_boolean_literals_and_boundary_constants(self) -> None:
+        source = "values = (True, False, 0, 1, 2, 0.0, 1.0, '0', None)\n"
+        expected = {
+            "const (True -> False)": (0, False),
+            "const (False -> True)": (1, True),
+            "const (0 -> 1)": (2, 1),
+            "const (1 -> 0)": (3, 0),
+            "const (2 -> 1)": (4, 1),
+        }
+        mutants = _generate_mutated_sources(source, "sut.py", max_mutants=20)
+        self.assertEqual(len(mutants), len(expected))
+        self.assertEqual({mutant[1] for mutant in mutants}, set(expected))
+        original = (True, False, 0, 1, 2, 0.0, 1.0, '0', None)
+        for _, kind, _, _, mutated in mutants:
+            with self.subTest(kind=kind):
+                index, value = expected[kind]
+                # Parse values without executing the generated source.
+                actual = ast.literal_eval(ast.parse(mutated).body[0].value)
+                wanted = list(original)
+                wanted[index] = value
+                self.assertEqual(actual, tuple(wanted))
+                self.assertEqual(tuple(map(type, actual)), tuple(map(type, wanted)))
+
+    def test_literal_mutations_respect_max_mutants(self) -> None:
+        source = "values = (True, False, 0, 1)\n"
+        mutants = _generate_mutated_sources(source, "sut.py", max_mutants=2)
+        self.assertEqual(
+            [mutant[1] for mutant in mutants],
+            ["const (True -> False)", "const (False -> True)"],
+        )
+
+    def test_literal_mutants_are_reported_as_killed_or_surviving(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sut = root / "sut.py"
+            sut.write_text(
+                "def flag():\n    return True\n"
+                "def offset():\n    return 0\n",
+                encoding="utf-8",
+            )
+            for name, assertions, survived in (
+                ("test_weak.py", "        self.assertIsInstance(flag(), bool)\n"
+                                 "        self.assertIsInstance(offset(), int)\n", 2),
+                ("test_strong.py", "        self.assertIs(flag(), True)\n"
+                                   "        self.assertEqual(offset(), 0)\n", 0),
+            ):
+                test_file = root / name
+                test_file.write_text(
+                    "import unittest\nfrom sut import flag, offset\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_ok(self):\n" + assertions,
+                    encoding="utf-8",
+                )
+                rep = run_mutation_verification(root, sut, test_file)
+                self.assertEqual(rep.total_mutants, 2)
+                self.assertEqual(rep.survived_mutants, survived)
+                self.assertEqual({o.mutation_kind for o in rep.outcomes},
+                                 {"const (True -> False)", "const (0 -> 1)"})
 
     def test_cli_check_diff_and_demo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

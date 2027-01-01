@@ -54,6 +54,7 @@ class TestRefundStrong(unittest.TestCase):
 
     def test_refund_invalid_and_boundary_payouts(self):
         assert process_refund(0, 10) == {"status": "INVALID", "amount": 0}
+        assert process_refund(1, 0) == {"status": "SUCCESS", "amount": 1}
         assert process_refund(50, 100) == {"status": "REJECTED", "amount": 0}
         assert process_refund(100, 100) == {"status": "SUCCESS", "amount": 0}
 '''
