@@ -259,6 +259,25 @@ def analyze_source(source: str, file_path: str = "<string>") -> tuple[int, list[
                             )
                         )
                         weak_asserts += 1
+                    elif (
+                        attr == "assertEqual"
+                        and len(sub.args) in (2, 3)
+                        and isinstance(sub.args[0], ast.Name)
+                        and isinstance(sub.args[1], ast.Name)
+                        and sub.args[0].id == sub.args[1].id
+                    ):
+                        emit(
+                            TestFinding(
+                                code="TT003",
+                                severity="high",
+                                category="vacuous_assertion",
+                                file_path=file_path,
+                                line=sub.lineno,
+                                test_name=tname,
+                                message="assertEqual compares the same variable to itself",
+                            )
+                        )
+                        weak_asserts += 1
                     elif attr in ("assertIsNotNone", "assertIsInstance"):
                         emit(
                             TestFinding(

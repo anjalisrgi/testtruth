@@ -51,6 +51,18 @@ def test_clone_two():
 
 
 class TestAnalyzerAndDiff(unittest.TestCase):
+    def test_assert_equal_identical_names(self):
+        code = """
+def test_compare(self):
+    self.assertEqual(value, value)
+    self.assertEqual(value, value, "message")
+    self.assertEqual(value, expected)
+    self.assertEqual(next(it), next(it))
+    self.assertNotEqual(value, value)
+"""
+        _, findings, _ = analyze_source(code)
+        self.assertEqual([f.line for f in findings if f.code == "TT003"], [3, 4])
+
     def test_only_checks_nonempty_or_rendered_text(self) -> None:
         code = '''
 def test_size():
