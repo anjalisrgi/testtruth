@@ -373,6 +373,32 @@ class TestMutatorAndCLI(unittest.TestCase):
         location = run["results"][0]["locations"][0]["physicalLocation"]
         self.assertEqual(location["artifactLocation"]["uri"], "tests/my%20test.py")
 
+    def test_cli_mutate_error_handling_for_missing_paths_and_max_mutants(self) -> None:
+        from testtruth.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "mod.py"
+            tst = root / "test_mod.py"
+            src.write_text("def inc(x):\n    return x + 1\n", encoding="utf-8")
+            tst.write_text(
+                "import unittest\nfrom mod import inc\n\nclass T(unittest.TestCase):\n    def test_inc(self):\n        self.assertEqual(inc(1), 2)\n",
+                encoding="utf-8",
+            )
+            cases = [
+                ["mutate", "--root", str(root), "--src", str(root / "missing.py"), "--tests", str(tst)],
+                ["mutate", "--root", str(root), "--src", str(src), "--tests", str(root / "missing_tests.py")],
+                ["mutate", "--root", str(root), "--src", str(src), "--tests", str(tst), "--max-mutants", "0"],
+                ["mutate", "--root", str(root), "--src", str(src), "--tests", str(tst), "--max-mutants", "-1"],
+            ]
+            for argv in cases:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                    cli_main(argv)
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertNotIn("Traceback", err.getvalue())
+                self.assertTrue(err.getvalue().strip())
+
 
 if __name__ == "__main__":
     unittest.main()
