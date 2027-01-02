@@ -4,13 +4,195 @@ from __future__ import annotations
 
 import ast
 import copy
+import math
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from testtruth.models import MutantOutcome, MutationReport
+from testtruth.models import (
+    OUTCOME_ERROR,
+    OUTCOME_INVALID_MUTANT,
+    OUTCOME_KILLED,
+    OUTCOME_SURVIVED,
+    OUTCOME_TIMEOUT,
+    MutantOutcome,
+    MutationReport,
+)
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_RAN_NONZERO_RE = re.compile(r"\bran\s+([1-9]\d*)\s+test")
+_RAN_ZERO_RE = re.compile(r"\bran\s+0\s+tests?\b")
+_UNITTEST_SKIPPED_RE = re.compile(r"\bskipped=(\d+)\b")
+_UNITTEST_FAILURES_RE = re.compile(r"\bfailures=([1-9]\d*)\b")
+_UNITTEST_ERRORS_RE = re.compile(r"\berrors=([1-9]\d*)\b")
+_PYTEST_FAILED_RE = re.compile(r"\b([1-9]\d*)\s+failed\b")
+_PYTEST_PASSED_RE = re.compile(r"\b([1-9]\d*)\s+passed\b")
+_PYTEST_SKIPPED_RE = re.compile(r"\b([1-9]\d*)\s+skipped\b")
+_PYTEST_ERRORS_RE = re.compile(r"\b([1-9]\d*)\s+errors?\b")
+_SETUP_TEARDOWN_RE = re.compile(
+    r"(?:^|\n)\s*error:\s*(?:setup|teardown)(?:class|module)?\b"
+    r"|\bin\s+(?:setup|teardown)(?:class|module)?\b"
+    r"|\berror\s+at\s+(?:setup|teardown)\s+of\b",
+)
+_INFRA_DEP_RE = re.compile(
+    r"\b(?:modulenotfounderror|importerror|oserror|filenotfounderror|permissionerror"
+    r"|connectionerror|memoryerror|systemerror|timeouterror|nameerror|unboundlocalerror"
+    r"|runtimeerror)\s*:",
+)
+_REASON_PRIORITY = (
+    "syntaxerror",
+    "indentationerror",
+    "no module named",
+    "error collecting",
+    "collection error",
+    "error at setup of",
+    "error at teardown of",
+    "unittest.loader._failedtest",
+    "setupclass",
+    "teardownclass",
+    "setupmodule",
+    "teardownmodule",
+    "modulenotfounderror",
+    "importerror",
+    "oserror",
+    "filenotfounderror",
+    "permissionerror",
+    "connectionerror",
+    "assertionerror",
+    "failed (",
+    "fail:",
+    "error:",
+    "failed",
+)
+
+
+def _sanitize_reason(text: str, *, fallback: str, max_len: int = 220) -> str:
+    """Extract one concise, control-char-free diagnostic line for reporting."""
+    cleaned = _ANSI_RE.sub("", text or "")
+    lines = [re.sub(r"\s+", " ", line).strip() for line in cleaned.splitlines()]
+    lines = [line for line in lines if line]
+    if not lines:
+        return fallback
+    chosen = ""
+    for line in lines:
+        low = line.lower()
+        if any(token in low for token in _REASON_PRIORITY):
+            chosen = line
+            break
+    if not chosen:
+        chosen = lines[-1]
+    if len(chosen) > max_len:
+        chosen = chosen[: max_len - 3].rstrip() + "..."
+    return chosen
+
+
+def _classify_runner_outcome(
+    runner: str,
+    returncode: int | None,
+    output: str,
+) -> tuple[str, str]:
+    """Classify subprocess exit code and output into explicit mutation outcomes."""
+    low = (output or "").lower()
+    reason = _sanitize_reason(output, fallback=f"{runner} exited with code {returncode}")
+
+    if returncode is None:
+        return OUTCOME_ERROR, reason
+    if returncode < 0:
+        return OUTCOME_ERROR, f"{runner} terminated by signal {-returncode}: {reason}"
+
+    if runner == "pytest":
+        if returncode == 0:
+            if "no tests ran" in low:
+                return OUTCOME_ERROR, "No tests collected by pytest"
+            if _PYTEST_SKIPPED_RE.search(low) and not _PYTEST_PASSED_RE.search(low):
+                return OUTCOME_ERROR, "All pytest tests were skipped"
+            return OUTCOME_SURVIVED, "SURVIVED: tests still passed despite injected bug!"
+        if returncode == 1:
+            if "no module named pytest" in low:
+                return OUTCOME_ERROR, "pytest runner is not installed"
+            if "error collecting" in low or "collection error" in low:
+                if "syntaxerror" in low or "indentationerror" in low:
+                    return OUTCOME_INVALID_MUTANT, reason
+                return OUTCOME_ERROR, f"pytest collection error: {reason}"
+            if "syntaxerror" in low or "indentationerror" in low:
+                return OUTCOME_INVALID_MUTANT, reason
+            if _SETUP_TEARDOWN_RE.search(low):
+                return OUTCOME_ERROR, f"pytest setup/teardown error: {reason}"
+            if _PYTEST_ERRORS_RE.search(low) and not _PYTEST_FAILED_RE.search(low):
+                return OUTCOME_ERROR, f"pytest runtime/fixture error: {reason}"
+            if _INFRA_DEP_RE.search(low) and "assertionerror" not in low:
+                return OUTCOME_ERROR, f"pytest infrastructure/dependency error: {reason}"
+            if _PYTEST_FAILED_RE.search(low) or "assertionerror" in low:
+                return OUTCOME_KILLED, reason
+            return OUTCOME_ERROR, f"Unknown pytest failure (exit 1): {reason}"
+        if returncode == 2:
+            if "syntaxerror" in low or "indentationerror" in low:
+                return OUTCOME_INVALID_MUTANT, reason
+            if "interrupted" in low:
+                return OUTCOME_ERROR, f"pytest interrupted (exit 2): {reason}"
+            return OUTCOME_ERROR, f"pytest collection/import error (exit 2): {reason}"
+        if returncode == 3:
+            return OUTCOME_ERROR, f"pytest internal error (exit 3): {reason}"
+        if returncode == 4:
+            return OUTCOME_ERROR, f"pytest usage error (exit 4): {reason}"
+        if returncode == 5:
+            return OUTCOME_ERROR, "No tests collected by pytest (exit 5)"
+        return OUTCOME_ERROR, f"Unexpected pytest exit code {returncode}: {reason}"
+
+    # unittest exit code handling
+    if returncode == 0:
+        if _RAN_ZERO_RE.search(low):
+            return OUTCOME_ERROR, "No tests collected by unittest"
+        ran_match = _RAN_NONZERO_RE.search(low)
+        skip_match = _UNITTEST_SKIPPED_RE.search(low)
+        if ran_match and skip_match and int(skip_match.group(1)) >= int(ran_match.group(1)):
+            return OUTCOME_ERROR, "All unittest tests were skipped"
+        return OUTCOME_SURVIVED, "SURVIVED: tests still passed despite injected bug!"
+    if returncode == 5:
+        return OUTCOME_ERROR, "No tests collected by unittest (exit 5)"
+    if returncode == 1:
+        if "no module named unittest" in low:
+            return OUTCOME_ERROR, "unittest runner is unavailable"
+        if "syntaxerror" in low or "indentationerror" in low:
+            return OUTCOME_INVALID_MUTANT, reason
+        if (
+            "unittest.loader._failedtest" in low
+            or "importerror: failed to import test module" in low
+        ):
+            return OUTCOME_ERROR, f"unittest collection/import error: {reason}"
+        if _RAN_ZERO_RE.search(low):
+            return OUTCOME_ERROR, f"No tests executed by unittest: {reason}"
+        if _SETUP_TEARDOWN_RE.search(low) and not _UNITTEST_FAILURES_RE.search(low):
+            return OUTCOME_ERROR, f"unittest setup/teardown error: {reason}"
+        if _UNITTEST_ERRORS_RE.search(low) and not _UNITTEST_FAILURES_RE.search(low):
+            return OUTCOME_ERROR, f"unittest runtime/infrastructure error: {reason}"
+        if _INFRA_DEP_RE.search(low) and not _UNITTEST_FAILURES_RE.search(low) and "assertionerror" not in low:
+            return OUTCOME_ERROR, f"unittest infrastructure/dependency error: {reason}"
+        has_assertion_failure = bool(
+            _UNITTEST_FAILURES_RE.search(low)
+            or "assertionerror" in low
+            or low.startswith("fail:")
+            or "\nfail:" in low
+        )
+        if _RAN_NONZERO_RE.search(low) and has_assertion_failure:
+            return OUTCOME_KILLED, reason
+        return OUTCOME_ERROR, f"Unknown unittest failure (exit 1): {reason}"
+    return OUTCOME_ERROR, f"Unexpected unittest exit code {returncode}: {reason}"
+
+
+def _outcome_detail(status: str, reason: str) -> str:
+    if status == OUTCOME_KILLED:
+        return f"Tests failed cleanly (bug caught): {reason}"
+    if status == OUTCOME_SURVIVED:
+        return "SURVIVED: tests still passed despite injected bug!"
+    if status == OUTCOME_TIMEOUT:
+        return f"TIMEOUT (unresolved): {reason}"
+    if status == OUTCOME_INVALID_MUTANT:
+        return f"INVALID_MUTANT (excluded): {reason}"
+    return f"ERROR (unresolved): {reason}"
 
 _BINOP_SWAPS: tuple[tuple[type[ast.operator], type[ast.operator], str], ...] = (
     (ast.Add, ast.Sub, "+ -> -"),
@@ -145,6 +327,45 @@ def _generate_mutated_sources(source: str, filename: str, max_mutants: int) -> l
     return mutants[:max_mutants]
 
 
+def _build_mutation_report(
+    outcomes: list[MutantOutcome],
+    *,
+    runner: str,
+    interrupted: bool,
+) -> MutationReport:
+    killed_cnt = sum(1 for o in outcomes if o.status == OUTCOME_KILLED)
+    survived = tuple(o for o in outcomes if o.status == OUTCOME_SURVIVED)
+    timeout_cnt = sum(1 for o in outcomes if o.status == OUTCOME_TIMEOUT)
+    invalid_cnt = sum(1 for o in outcomes if o.status == OUTCOME_INVALID_MUTANT)
+    error_cnt = sum(1 for o in outcomes if o.status == OUTCOME_ERROR)
+    unresolved = tuple(
+        o for o in outcomes if o.status not in (OUTCOME_KILLED, OUTCOME_SURVIVED)
+    )
+    valid_cnt = killed_cnt + len(survived)
+    excluded_cnt = len(unresolved)
+    score_status = "available" if valid_cnt > 0 else "unavailable"
+    score_pct = round((killed_cnt / valid_cnt) * 100.0, 2) if valid_cnt > 0 else None
+    complete = (excluded_cnt == 0) and (not interrupted)
+    return MutationReport(
+        total_mutants=len(outcomes),
+        killed_mutants=killed_cnt,
+        survived_mutants=len(survived),
+        mutation_score_pct=score_pct,
+        escaped_examples=survived,
+        outcomes=tuple(outcomes),
+        timeout_mutants=timeout_cnt,
+        invalid_mutants=invalid_cnt,
+        error_mutants=error_cnt,
+        valid_mutants=valid_cnt,
+        excluded_mutants=excluded_cnt,
+        score_status=score_status,
+        complete=complete,
+        interrupted=interrupted,
+        unresolved_outcomes=unresolved,
+        runner=runner,
+    )
+
+
 def run_mutation_verification(
     project_root: Path,
     target_source: Path,
@@ -152,18 +373,30 @@ def run_mutation_verification(
     *,
     max_mutants: int = 30,
     runner: str = "unittest",
+    timeout_seconds: float = 10.0,
 ) -> MutationReport:
     """Copy ``project_root`` to an isolated temp dir, mutate ``target_source``, and run tests."""
+    if runner not in ("unittest", "pytest"):
+        raise ValueError(f"Unsupported runner: {runner!r} (expected 'unittest' or 'pytest')")
+    if isinstance(max_mutants, bool) or not isinstance(max_mutants, int) or max_mutants < 1:
+        raise ValueError(f"max_mutants must be a positive integer (got {max_mutants!r})")
+    if not isinstance(timeout_seconds, (int, float)) or isinstance(timeout_seconds, bool) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError(f"timeout_seconds must be a positive finite number (got {timeout_seconds!r})")
+
     rel_src = target_source.resolve().relative_to(project_root.resolve())
     rel_test = test_target.resolve().relative_to(project_root.resolve())
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / "work"
-        shutil.copytree(project_root, work)
+        shutil.copytree(
+            project_root,
+            work,
+            ignore=shutil.ignore_patterns(".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache"),
+        )
         work_src = work / rel_src
         work_test = work / rel_test
 
-        def _run_suite() -> tuple[bool, str]:
+        def _run_suite() -> tuple[str, int | None, str]:
             if runner == "pytest":
                 cmd = [sys.executable, "-B", "-m", "pytest", "-q", str(work_test)]
             else:
@@ -178,25 +411,66 @@ def run_mutation_verification(
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=10,
+                    timeout=timeout_seconds,
                 )
-                return proc.returncode == 0, (proc.stderr or proc.stdout).strip()
             except subprocess.TimeoutExpired:
-                return False, "Timeout (mutant induced infinite loop / hang)"
+                return (
+                    OUTCOME_TIMEOUT,
+                    None,
+                    f"Timed out after {timeout_seconds:g}s (mutant did not finish)",
+                )
+            except FileNotFoundError as exc:
+                return OUTCOME_ERROR, None, _sanitize_reason(str(exc), fallback="Runner executable not found")
+            except OSError as exc:
+                return OUTCOME_ERROR, None, _sanitize_reason(str(exc), fallback="OS error running test suite")
 
-        baseline_ok, base_out = _run_suite()
-        if not baseline_ok:
-            raise RuntimeError(f"Baseline tests failed before mutation testing:\n{base_out}")
+            combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
+            status, reason = _classify_runner_outcome(runner, proc.returncode, combined)
+            return status, proc.returncode, reason
+
+        base_status, base_rc, base_reason = _run_suite()
+        if base_status != OUTCOME_SURVIVED:
+            raise RuntimeError(
+                f"Baseline tests failed before mutation testing "
+                f"[{base_status}, exit={base_rc}]: {base_reason}"
+            )
 
         orig_source = work_src.read_text(encoding="utf-8")
-        mutants = _generate_mutated_sources(orig_source, str(rel_src), max_mutants=max_mutants)
+        try:
+            mutants = _generate_mutated_sources(orig_source, str(rel_src), max_mutants=max_mutants)
+        except SyntaxError as exc:
+            raise RuntimeError(
+                f"Target source contains invalid Python syntax at line {exc.lineno}: {exc.msg}"
+            ) from exc
+
         outcomes: list[MutantOutcome] = []
+        interrupted = False
 
         try:
             for idx, (lineno, kind, orig_line, mut_line, mut_code) in enumerate(mutants, start=1):
+                try:
+                    compile(mut_code, str(rel_src), "exec")
+                except (SyntaxError, ValueError) as exc:
+                    reason = _sanitize_reason(str(exc), fallback="Mutated source failed to compile")
+                    outcomes.append(
+                        MutantOutcome(
+                            mutant_id=f"MUT-{idx:03d}",
+                            source_file=str(rel_src),
+                            line=lineno,
+                            mutation_kind=kind,
+                            original_code=orig_line,
+                            mutated_code=mut_line,
+                            killed=False,
+                            status=OUTCOME_INVALID_MUTANT,
+                            exit_code=None,
+                            reason=reason,
+                            detail=_outcome_detail(OUTCOME_INVALID_MUTANT, reason),
+                        )
+                    )
+                    continue
+
                 work_src.write_text(mut_code, encoding="utf-8")
-                still_passed, _ = _run_suite()
-                killed = not still_passed
+                status, exit_code, reason = _run_suite()
                 outcomes.append(
                     MutantOutcome(
                         mutant_id=f"MUT-{idx:03d}",
@@ -205,22 +479,16 @@ def run_mutation_verification(
                         mutation_kind=kind,
                         original_code=orig_line,
                         mutated_code=mut_line,
-                        killed=killed,
-                        detail="Tests failed cleanly (bug caught)" if killed else "SURVIVED: tests still passed despite injected bug!",
+                        killed=(status == OUTCOME_KILLED),
+                        status=status,
+                        exit_code=exit_code,
+                        reason=reason,
+                        detail=_outcome_detail(status, reason),
                     )
                 )
+        except KeyboardInterrupt:
+            interrupted = True
         finally:
             work_src.write_text(orig_source, encoding="utf-8")
 
-    total = len(outcomes)
-    killed_cnt = sum(1 for o in outcomes if o.killed)
-    survived = tuple(o for o in outcomes if not o.killed)
-    score_pct = round((killed_cnt / total) * 100.0, 2) if total else 100.0
-    return MutationReport(
-        total_mutants=total,
-        killed_mutants=killed_cnt,
-        survived_mutants=len(survived),
-        mutation_score_pct=score_pct,
-        escaped_examples=survived,
-        outcomes=tuple(outcomes),
-    )
+    return _build_mutation_report(outcomes, runner=runner, interrupted=interrupted)

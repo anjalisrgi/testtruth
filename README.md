@@ -78,6 +78,15 @@ assert result is not None  # testtruth: ignore[TT002] - deliberate import smoke 
 
 Unexplained `# testtruth: ignore[...]` tags remain active findings.
 
+## Mutation Outcome & Exit Semantics
+
+Each mutant is classified explicitly as `killed`, `survived`, `timeout`, `invalid_mutant`, or `error`. Only genuine test-detected failures count as `killed`.
+
+- **Clean detection score:** `killed / (killed + survived)` (for example, `8` killed, `1` survivor, `1` timeout reports `88.89%` on `9` valid outcomes and `1` unresolved timeout excluded from the denominator).
+- **Zero valid mutants:** Reported as `N/A` in text/Markdown/HTML and `mutation_score_pct: null` with `score_status: "unavailable"` in JSON.
+- **Exit code:** `0` only when there are zero high-severity static/diff findings, zero survived mutants, zero unresolved outcomes, and a defined mutation score. Incomplete or unavailable mutation runs exit `1` (`recommendation: "INCOMPLETE"`).
+- **Migration note:** Consumers reading `mutation_report.mutation_score_pct` should handle `null` / `None` when `score_status == "unavailable"`. Existing legacy fields remain present.
+
 ## GitHub Actions
 
 ```yaml
