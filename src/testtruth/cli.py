@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import tempfile
 from pathlib import Path
 
@@ -105,6 +106,7 @@ def main(argv: list[str] | None = None) -> int:
     p_mut.add_argument("--tests", type=Path, required=True, help="Unittest or pytest file/directory.")
     p_mut.add_argument("--runner", choices=("unittest", "pytest"), default="unittest")
     p_mut.add_argument("--max-mutants", type=int, default=30)
+    p_mut.add_argument("--min-kill-rate", type=float, default=None, help="Minimum kill rate in [0.0, 1.0].")
     p_mut.add_argument("--format", choices=("text", "json", "markdown", "github", "sarif"), default="text")
     p_mut.add_argument("--html", type=Path, default=None)
 
@@ -139,6 +141,10 @@ def main(argv: list[str] | None = None) -> int:
             p_mut.error(f"--tests path does not exist (got {args.tests})")
         if args.max_mutants < 1:
             p_mut.error(f"--max-mutants must be a positive integer (got {args.max_mutants})")
+        if args.min_kill_rate is not None and (
+            not math.isfinite(args.min_kill_rate) or not (0.0 <= args.min_kill_rate <= 1.0)
+        ):
+            p_mut.error(f"--min-kill-rate must be a finite float in [0.0, 1.0] (got {args.min_kill_rate})")
 
         m_rep = run_mutation_verification(
             args.root,
@@ -153,7 +159,11 @@ def main(argv: list[str] | None = None) -> int:
             mutation_report=m_rep,
             recommendation="REVIEW_REQUIRED" if m_rep.survived_mutants else "PASS",
         )
-        return _emit(rep, args.format, args.html)
+        code = _emit(rep, args.format, args.html)
+        if args.min_kill_rate is not None:
+            kill_rate = m_rep.mutation_score_pct / 100.0
+            return 0 if kill_rate >= args.min_kill_rate else 1
+        return code
 
     if args.command == "demo":
         with tempfile.TemporaryDirectory() as tmp:

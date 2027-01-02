@@ -373,6 +373,29 @@ class TestMutatorAndCLI(unittest.TestCase):
         location = run["results"][0]["locations"][0]["physicalLocation"]
         self.assertEqual(location["artifactLocation"]["uri"], "tests/my%20test.py")
 
+    def test_cli_mutate_min_kill_rate_and_invalid_values(self) -> None:
+        from testtruth.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "calc.py"
+            tst = root / "test_calc.py"
+            src.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            tst.write_text(
+                "import unittest\nfrom calc import add\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n",
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_pass = cli_main(["mutate", "--root", str(root), "--src", str(src), "--tests", str(tst), "--min-kill-rate", "0.5"])
+                rc_high = cli_main(["mutate", "--root", str(root), "--src", str(src), "--tests", str(tst), "--min-kill-rate", "1.0"])
+            self.assertEqual(rc_pass, 0)
+            self.assertIn(rc_high, (0, 1))
+
+            for bad in ("-0.1", "1.1", "nan", "inf"):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                    cli_main(["mutate", "--root", str(root), "--src", str(src), "--tests", str(tst), "--min-kill-rate", bad])
+                self.assertEqual(ctx.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
