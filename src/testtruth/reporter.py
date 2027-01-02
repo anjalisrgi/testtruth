@@ -7,7 +7,29 @@ import json
 from pathlib import Path
 from urllib.parse import quote
 
-from testtruth.models import TestTruthReport
+from testtruth.models import (
+    OUTCOME_ERROR,
+    OUTCOME_INVALID_MUTANT,
+    OUTCOME_KILLED,
+    OUTCOME_SURVIVED,
+    OUTCOME_TIMEOUT,
+    MutationReport,
+    TestTruthReport,
+)
+
+
+def _format_score(m: MutationReport) -> str:
+    if m.score_status == "unavailable" or m.mutation_score_pct is None:
+        return "N/A"
+    return f"{m.mutation_score_pct:.2f}%"
+
+
+def _completeness_label(m: MutationReport) -> str:
+    if m.interrupted:
+        return "interrupted"
+    if m.score_status == "unavailable":
+        return "unavailable"
+    return "complete" if m.complete else "incomplete"
 
 
 def format_text_report(report: TestTruthReport) -> str:
@@ -28,20 +50,32 @@ def format_text_report(report: TestTruthReport) -> str:
         m = report.mutation_report
         lines.append("")
         lines.append(
-            f"Mutation Verification: {m.mutation_score_pct:.2f}% "
-            f"({m.killed_mutants}/{m.total_mutants} killed, {m.survived_mutants} survived)"
+            f"Mutation Verification: {_format_score(m)} "
+            f"({m.killed_mutants}/{m.valid_mutants} valid killed, {m.survived_mutants} survived; "
+            f"excluded: {m.excluded_mutants} "
+            f"[timeout={m.timeout_mutants}, invalid={m.invalid_mutants}, error={m.error_mutants}]; "
+            f"status={_completeness_label(m)})"
         )
         for esc in m.escaped_examples[:10]:
             lines.append(
                 f"  [ESCAPED] {esc.mutant_id} {esc.source_file}:{esc.line} "
                 f"({esc.mutation_kind}): {esc.original_code} -> {esc.mutated_code}"
             )
+        for item in m.unresolved_outcomes[:10]:
+            label = item.status.upper()
+            lines.append(
+                f"  [{label}] {item.mutant_id} {item.source_file}:{item.line} "
+                f"({item.mutation_kind}): {item.reason or item.detail}"
+            )
     return "\n".join(lines)
 
 
 def format_markdown_report(report: TestTruthReport) -> str:
     """Format PR-ready Markdown quality & mutation verification summary."""
-    badge = "Review Required" if report.exit_code != 0 else "Passed"
+    has_review = report.high_count > 0 or bool(
+        report.mutation_report and report.mutation_report.survived_mutants > 0
+    )
+    badge = "Review Required" if has_review else ("Incomplete" if report.exit_code != 0 else "Passed")
     lines = [
         f"## TestTruth Report: {badge}",
         "",
@@ -54,9 +88,20 @@ def format_markdown_report(report: TestTruthReport) -> str:
     ]
     if report.mutation_report is not None:
         m = report.mutation_report
+        sev = (
+            "High"
+            if m.survived_mutants
+            else ("Warning" if (m.score_status == "unavailable" or not m.complete) else "Pass")
+        )
         lines.append(
-            f"| Controlled mutations survived | {m.survived_mutants} / {m.total_mutants} "
-            f"({m.mutation_score_pct:.1f}% caught) | {'High' if m.survived_mutants else 'Pass'} |"
+            f"| Controlled mutations (clean score) | {_format_score(m)} "
+            f"({m.killed_mutants}/{m.valid_mutants} valid killed, {m.survived_mutants} survived, "
+            f"{m.excluded_mutants} excluded; {_completeness_label(m)}) | {sev} |"
+        )
+        lines.append(
+            f"| Excluded mutation outcomes | {m.excluded_mutants} "
+            f"(timeout={m.timeout_mutants}, invalid={m.invalid_mutants}, error={m.error_mutants}) | "
+            f"{'Warning' if m.excluded_mutants else 'Pass'} |"
         )
     if report.findings:
         lines.extend(["", "### Findings", ""])
@@ -66,6 +111,13 @@ def format_markdown_report(report: TestTruthReport) -> str:
         lines.extend(["", "### Escaped Bugs (Survived Mutations)", ""])
         for esc in report.mutation_report.escaped_examples[:10]:
             lines.append(f"- `{esc.mutant_id}` `{esc.source_file}:{esc.line}` `{esc.mutation_kind}`: `{esc.original_code}` -> `{esc.mutated_code}`")
+    if report.mutation_report and report.mutation_report.unresolved_outcomes:
+        lines.extend(["", "### Unresolved Mutants (Excluded from Clean Score)", ""])
+        for item in report.mutation_report.unresolved_outcomes[:10]:
+            lines.append(
+                f"- `{item.mutant_id}` (`{item.status}`) `{item.source_file}:{item.line}` "
+                f"`{item.mutation_kind}`: {item.reason or item.detail}"
+            )
     return "\n".join(lines)
 
 
@@ -76,10 +128,24 @@ def format_github_annotations(report: TestTruthReport) -> str:
         lvl = "error" if f.severity == "high" else ("warning" if f.severity == "medium" else "notice")
         lines.append(f"::{lvl} file={f.file_path},line={f.line}::{f.code} [{f.test_name}] {f.message}")
     if report.mutation_report:
-        for esc in report.mutation_report.escaped_examples:
+        m = report.mutation_report
+        for esc in m.escaped_examples:
             lines.append(
                 f"::error file={esc.source_file},line={esc.line}::{esc.mutant_id} "
                 f"Survived mutation ({esc.mutation_kind}): {esc.original_code} -> {esc.mutated_code}"
+            )
+        for item in m.unresolved_outcomes:
+            lines.append(
+                f"::warning file={item.source_file},line={item.line}::{item.mutant_id} "
+                f"{item.status.upper()} ({item.mutation_kind}): {item.reason or item.detail}"
+            )
+        if m.score_status == "unavailable":
+            lines.append(
+                "::warning ::No valid mutants evaluated (score=N/A, status=unavailable)."
+            )
+        if m.interrupted:
+            lines.append(
+                "::warning ::Mutation run was interrupted before completion (results are partial)."
             )
     return "\n".join(lines) or "testtruth: no findings."
 
@@ -101,19 +167,29 @@ def render_testtruth_html(
     mut_section = ""
     if report.mutation_report is not None:
         m = report.mutation_report
+        badge_map = {
+            OUTCOME_KILLED: ("ok", "KILLED"),
+            OUTCOME_SURVIVED: ("high", "ESCAPED"),
+            OUTCOME_TIMEOUT: ("medium", "TIMEOUT"),
+            OUTCOME_INVALID_MUTANT: ("medium", "INVALID"),
+            OUTCOME_ERROR: ("medium", "ERROR"),
+        }
         m_rows = "".join(
             f"<tr><td><code>{html.escape(o.mutant_id)}</code></td>"
             f"<td>{o.line}</td><td>{html.escape(o.mutation_kind)}</td>"
             f"<td><code>{html.escape(o.original_code)}</code></td>"
-            f"<td><span class='badge {'ok' if o.killed else 'high'}'>"
-            f"{'KILLED' if o.killed else 'ESCAPED'}</span></td></tr>"
+            f"<td><span class='badge {badge_map.get(o.status, ('medium', 'ERROR'))[0]}'>"
+            f"{badge_map.get(o.status, ('medium', o.status.upper()))[1]}</span></td>"
+            f"<td>{html.escape(o.reason or o.detail)}</td></tr>"
             for o in m.outcomes
         )
         mut_section = (
             f"<div class='card'><h2>Controlled Mutation Verification "
-            f"({m.mutation_score_pct:.1f}% caught · {m.survived_mutants} escaped)</h2>"
+            f"({_format_score(m)} · {m.killed_mutants}/{m.valid_mutants} valid killed · "
+            f"{m.survived_mutants} escaped · {m.excluded_mutants} excluded · "
+            f"{_completeness_label(m)})</h2>"
             "<table><thead><tr><th>Mutant</th><th>Line</th><th>Mutation</th>"
-            "<th>Original</th><th>Verdict</th></tr></thead>"
+            "<th>Original</th><th>Verdict</th><th>Reason</th></tr></thead>"
             f"<tbody>{m_rows}</tbody></table></div>"
         )
 
@@ -129,10 +205,10 @@ def render_testtruth_html(
                 "<th>Mutation Score</th><th>Escaped Bugs</th></tr></thead><tbody>"
                 f"<tr><td><strong>Weak AI-Style Tests (<code>assert result is not None</code>)</strong></td>"
                 f"<td>Yes (all pass!)</td><td>{len(w.findings)} ({w.high_count} high)</td>"
-                f"<td>{wm.mutation_score_pct:.1f}%</td><td>{wm.survived_mutants}/{wm.total_mutants}</td></tr>"
+                f"<td>{_format_score(wm)}</td><td>{wm.survived_mutants}/{wm.valid_mutants}</td></tr>"
                 f"<tr><td><strong>Strong Business-State Tests</strong></td>"
                 f"<td>Yes (all pass!)</td><td>{len(s.findings)} ({s.high_count} high)</td>"
-                f"<td>{sm.mutation_score_pct:.1f}%</td><td>{sm.survived_mutants}/{sm.total_mutants}</td></tr>"
+                f"<td>{_format_score(sm)}</td><td>{sm.survived_mutants}/{sm.valid_mutants}</td></tr>"
                 "</tbody></table></div>"
             )
 
@@ -220,23 +296,31 @@ def format_sarif_report(report: TestTruthReport) -> str:
         results.append(result)
 
     if report.mutation_report:
-        for mutant in report.mutation_report.outcomes:
-            if mutant.killed:
+        m = report.mutation_report
+        rule_map = {
+            OUTCOME_SURVIVED: ("MUTATION_SURVIVED", "A mutated implementation survived the test suite", "error"),
+            OUTCOME_TIMEOUT: ("MUTATION_TIMEOUT", "A mutated implementation timed out and was excluded from clean score", "warning"),
+            OUTCOME_INVALID_MUTANT: ("MUTATION_INVALID", "A mutated implementation was syntactically invalid and excluded", "warning"),
+            OUTCOME_ERROR: ("MUTATION_ERROR", "A mutant run hit an infrastructure or collection error and was excluded", "warning"),
+        }
+        for mutant in m.outcomes:
+            if mutant.status == OUTCOME_KILLED:
                 continue
 
-            rule_id = "MUTATION_SURVIVED"
-            add_rule(rule_id, "A mutated implementation survived the test suite")
+            rule_id, rule_desc, level = rule_map.get(mutant.status, rule_map[OUTCOME_ERROR])
+            add_rule(rule_id, rule_desc)
 
+            detail_text = (
+                f"{mutant.mutant_id} survived mutation ({mutant.mutation_kind}): "
+                f"{mutant.original_code} -> {mutant.mutated_code}"
+                if mutant.status == OUTCOME_SURVIVED
+                else f"{mutant.mutant_id} {mutant.status} ({mutant.mutation_kind}): "
+                f"{mutant.reason or mutant.detail}"
+            )
             results.append({
                 "ruleId": rule_id,
-                "level": "error",
-                "message": {
-                    "text": (
-                        f"{mutant.mutant_id} survived mutation "
-                        f"({mutant.mutation_kind}): "
-                        f"{mutant.original_code} -> {mutant.mutated_code}"
-                    )
-                },
+                "level": level,
+                "message": {"text": detail_text},
                 "locations": [{
                     "physicalLocation": {
                         "artifactLocation": {
@@ -248,22 +332,71 @@ def format_sarif_report(report: TestTruthReport) -> str:
                 "properties": {
                     "mutantId": mutant.mutant_id,
                     "mutationKind": mutant.mutation_kind,
+                    "status": mutant.status,
                 },
             })
+        if m.score_status == "unavailable":
+            add_rule("MUTATION_UNAVAILABLE", "No valid mutants were evaluated for mutation scoring")
+            results.append({
+                "ruleId": "MUTATION_UNAVAILABLE",
+                "level": "warning",
+                "message": {"text": "No valid mutants evaluated; mutation score is unavailable (N/A)."},
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": "."},
+                        "region": {"startLine": 1},
+                    }
+                }],
+                "properties": {"scoreStatus": "unavailable"},
+            })
+        if m.interrupted:
+            add_rule("MUTATION_INTERRUPTED", "Mutation execution was interrupted before completion")
+            results.append({
+                "ruleId": "MUTATION_INTERRUPTED",
+                "level": "warning",
+                "message": {"text": "Mutation run was interrupted before completion; results are partial."},
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": "."},
+                        "region": {"startLine": 1},
+                    }
+                }],
+                "properties": {"interrupted": True, "complete": False},
+            })
+
+    run_entry: dict[str, object] = {
+        "tool": {
+            "driver": {
+                "name": "TestTruth",
+                "informationUri": "https://github.com/anjalisrgi/testtruth",
+                "rules": list(rules.values()),
+            }
+        },
+        "results": results,
+    }
+    if report.mutation_report is not None:
+        m = report.mutation_report
+        run_entry["properties"] = {
+            "mutationSummary": {
+                "mutationScorePct": m.mutation_score_pct,
+                "scoreStatus": m.score_status,
+                "scoreFormula": m.score_formula,
+                "killedMutants": m.killed_mutants,
+                "survivedMutants": m.survived_mutants,
+                "validMutants": m.valid_mutants,
+                "excludedMutants": m.excluded_mutants,
+                "timeoutMutants": m.timeout_mutants,
+                "invalidMutants": m.invalid_mutants,
+                "errorMutants": m.error_mutants,
+                "complete": m.complete,
+                "interrupted": m.interrupted,
+            }
+        }
 
     sarif = {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
-        "runs": [{
-            "tool": {
-                "driver": {
-                    "name": "TestTruth",
-                    "informationUri": "https://github.com/anjalisrgi/testtruth",
-                    "rules": list(rules.values()),
-                }
-            },
-            "results": results,
-        }],
+        "runs": [run_entry],
     }
 
     return json.dumps(sarif, indent=2)

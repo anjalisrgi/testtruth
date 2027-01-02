@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- **Explicit mutation outcomes & clean detection score (`mutator.py`, `models.py`, `reporter.py`, `cli.py`)**: distinguish `killed`, `survived`, `timeout`, `invalid_mutant`, and `error` instead of counting timeouts or runner/collection failures as detections.
+- Compute clean detection score as `killed / (killed + survived)` when defined; report `N/A` and `score_status="unavailable"` when zero valid mutants exist (exit code `1` with `recommendation="INCOMPLETE"` instead of silently passing `100%`).
+- Distinguish `pytest` and `unittest` exit codes (including exit code `5` / `Ran 0 tests` / `unittest.loader._FailedTest`, `unittest` `ERROR:` setup/teardown/runtime/infra errors, `pytest` word-boundary failure matching and all-skipped exit `0` runs, and missing runner), validate `max_mutants=0` (`ValueError`), compile-check mutated source, sanitize reasons, and preserve partial incomplete reports on `KeyboardInterrupt` (with `::warning` GitHub annotation and SARIF `MUTATION_INTERRUPTED`).
+- **CI**: add explicit `permissions: contents: read` to `.github/workflows/ci.yml`.
+- **Module entry point (`src/testtruth/__main__.py`)**: support `python -m testtruth` matching the `testtruth` console script and exit codes, with regression tests (`tests/test_main_entrypoint.py`).
+- **Packaging**: migrate `pyproject.toml` to PEP 639 (`setuptools>=77.0.0`, `license = "MIT"`, `license-files = ["LICENSE"]`, remove deprecated license classifier).
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

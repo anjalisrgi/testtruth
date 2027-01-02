@@ -147,11 +147,20 @@ def main(argv: list[str] | None = None) -> int:
             max_mutants=args.max_mutants,
             runner=args.runner,
         )
+        rec = (
+            "REVIEW_REQUIRED"
+            if m_rep.survived_mutants
+            else (
+                "INCOMPLETE"
+                if (m_rep.score_status == "unavailable" or not m_rep.complete)
+                else "PASS"
+            )
+        )
         rep = TestTruthReport(
             scanned_files=1,
             scanned_tests=0,
             mutation_report=m_rep,
-            recommendation="REVIEW_REQUIRED" if m_rep.survived_mutants else "PASS",
+            recommendation=rec,
         )
         return _emit(rep, args.format, args.html)
 
