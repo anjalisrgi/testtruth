@@ -133,6 +133,13 @@ def main(argv: list[str] | None = None) -> int:
         return _emit(rep, args.format, args.html)
 
     if args.command == "mutate":
+        if not args.src.is_file():
+            p_mut.error(f"--src must point to an existing file (got {args.src})")
+        if not args.tests.exists():
+            p_mut.error(f"--tests path does not exist (got {args.tests})")
+        if args.max_mutants < 1:
+            p_mut.error(f"--max-mutants must be a positive integer (got {args.max_mutants})")
+
         m_rep = run_mutation_verification(
             args.root,
             args.src,

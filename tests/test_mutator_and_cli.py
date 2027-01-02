@@ -160,6 +160,51 @@ class TestMutatorAndCLI(unittest.TestCase):
                 self.assertEqual({o.mutation_kind for o in rep.outcomes},
                                  {"const (True -> False)", "const (0 -> 1)"})
 
+    def test_cli_mutate_validates_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "sut.py"
+            suite = root / "test_sut.py"
+            source.write_text("def inc(n):\n    return n + 1\n", encoding="utf-8")
+            suite.write_text(
+                "import unittest\nfrom sut import inc\n"
+                "class TestInc(unittest.TestCase):\n"
+                "    def test_inc(self):\n        self.assertEqual(inc(2), 3)\n",
+                encoding="utf-8",
+            )
+
+            def mutate(src: Path, tests: Path, limit: str) -> int:
+                return main([
+                    "mutate", "--root", str(root), "--src", str(src), "--tests", str(tests),
+                    "--max-mutants", limit, "--format", "json",
+                ])
+
+            for src, tests, limit, option, detail in (
+                (root / "missing_source.py", suite, "1", "--src", "missing_source.py"),
+                (source, root / "test_missing.py", "1", "--tests", "test_missing.py"),
+                (source, suite, "0", "--max-mutants", "positive integer"),
+                (source, suite, "-1", "--max-mutants", "positive integer"),
+            ):
+                with self.subTest(option=option, limit=limit):
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        with self.assertRaises(SystemExit) as exc:
+                            mutate(src, tests, limit)
+                    self.assertEqual(exc.exception.code, 2)
+                    self.assertEqual(out.getvalue(), "")
+                    diagnostic = err.getvalue().splitlines()[-1]
+                    self.assertIn(option, diagnostic)
+                    self.assertIn(detail, diagnostic)
+                    self.assertNotIn("Traceback", err.getvalue())
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = mutate(source, suite, "1")
+            self.assertEqual(rc, 0)
+            report = json.loads(buf.getvalue())["mutation_report"]
+            self.assertEqual(report["total_mutants"], 1)
+            self.assertEqual(report["killed_mutants"], 1)
+
     def test_cli_check_diff_and_demo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             f1 = Path(tmp) / "test_old.py"
